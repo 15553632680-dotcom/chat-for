@@ -199,6 +199,7 @@ input,textarea{font-family:inherit}
           <div class="title" id="chatTitle">—</div>
           <div class="status" id="chatStatus"></div>
         </div>
+        <button class="icon-btn" id="btnMore" title="更多">⋮</button>
       </div>
       <div class="chat-body" id="chatBody"><div class="msgs" id="msgs"></div></div>
       <div class="composer">
@@ -449,7 +450,7 @@ function updateReqBadge(){
 async function loadConversations(){
   const t0 = performance.now();
   const { data: mem } = await sb.from('conversation_members')
-    .select('conversation_id,last_read_at').eq('user_id', me.id);
+    .select('conversation_id,last_read_at,cleared_at').eq('user_id', me.id);
   const ids=(mem||[]).map(x=>x.conversation_id);
   if(!ids.length){ convs=[]; renderList(); updateMsgBadge(); return; }
 
@@ -481,14 +482,20 @@ async function loadConversations(){
   }
 
   const readMap=Object.fromEntries((mem||[]).map(x=>[x.conversation_id, x.last_read_at]));
+  const clearMap=Object.fromEntries((mem||[]).map(x=>[x.conversation_id, x.cleared_at || null]));
 
   convs = list.map(c=>{
     const otherRow = allMem.find(x=>x.conversation_id===c.id && x.user_id!==me.id);
-    const last = lastMap[c.id] || null;
+    const cleared_at = clearMap[c.id] || null;
+
+    // 只把「清除时间点之后」的消息当作最后一条
+    let last = lastMap[c.id] || null;
+    if(last && cleared_at && new Date(last.created_at) <= new Date(cleared_at)) last = null;
+
     const since = readMap[c.id] || '1970-01-01T00:00:00Z';
     // 未读数本地计算，不再发请求
     const unread = last && last.sender_id!==me.id && last.created_at>since ? 1 : 0;
-    return { ...c, other: otherRow?pmap[otherRow.user_id]:null, last, unread };
+    return { ...c, other: otherRow?pmap[otherRow.user_id]:null, last, unread, cleared_at };
   });
 
   // 【去重】同一个人只保留一个会话：优先保留有消息的、创建时间早的
@@ -821,9 +828,10 @@ async function openConversation(cid){
   if(innerWidth<=860) $('app').classList.add('chat-open');
   $('msgs').innerHTML = '<div class="tsep">加载中…</div>';
 
-  // 后台加载消息
-  const { data } = await sb.from('messages').select('*')
-    .eq('conversation_id', cid).order('created_at',{ascending:true});
+  // 后台加载消息（只取 cleared_at 之后的消息）
+  let q = sb.from('messages').select('*').eq('conversation_id', cid);
+  if(activeConv.cleared_at) q = q.gt('created_at', activeConv.cleared_at);
+  const { data } = await q.order('created_at',{ascending:true});
   msgs = data || [];
 
   // 如果用户已经切到别的会话，丢弃这次结果
@@ -1207,6 +1215,108 @@ $('listAction').onclick=()=>{
 $('backBtn').onclick=()=>{
   $('app').classList.remove('chat-open');
 };
+
+/* ===== 聊天设置菜单（清空记录 / 删除会话） ===== */
+$('btnMore').onclick=()=>{
+  if(!activeConv){ toast('请先打开一个会话', true); return; }
+  const host=$('modalHost');
+  host.innerHTML=`<div class="modal"><div class="modal-card">
+    <h3>聊天设置</h3>
+    <div class="pick-item" id="optClear">
+      <span style="font-size:20px">🧹</span>
+      <div class="item-main">
+        <div style="font-size:15px">清空聊天记录</div>
+        <div class="item-preview">仅清除本会话的所有消息（双方都会消失）</div>
+      </div>
+    </div>
+    <div class="pick-item" id="optDelete">
+      <span style="font-size:20px">🗑️</span>
+      <div class="item-main">
+        <div style="font-size:15px;color:var(--danger)">删除会话</div>
+        <div class="item-preview">清空消息并从我的列表移除</div>
+      </div>
+    </div>
+    <div class="row">
+      <button class="btn btn-sec" id="optCancel">取消</button>
+    </div>
+  </div></div>`;
+
+  const close=()=>host.innerHTML='';
+  $('optCancel').onclick=close;
+  host.querySelector('.modal').onclick=e=>{ if(e.target.classList.contains('modal')) close(); };
+
+  $('optClear').onclick=async()=>{
+    close();
+    await clearChatHistory(false);
+  };
+
+  $('optDelete').onclick=async()=>{
+    close();
+    await clearChatHistory(true);
+  };
+};
+
+async function clearChatHistory(alsoDeleteConv){
+  if(!activeConv) return;
+  const cid = activeConv.id;
+  const otherName = activeConv.other
+    ? (activeConv.other.display_name || activeConv.other.username)
+    : '对方';
+
+  const tip = alsoDeleteConv
+    ? `确定要删除与「${otherName}」的对话吗？\n\n只从你的列表移除，对方不受影响。`
+    : `确定要清空与「${otherName}」的聊天记录吗？\n\n只清空你的显示，对方的消息记录不受影响。`;
+
+  if(!confirm(tip)) return;
+
+  toast('正在处理…');
+  const nowIso = new Date().toISOString();
+
+  // 1. 标记清除时间点（只影响自己）
+  const { error: e1 } = await sb.from('conversation_members')
+    .update({ cleared_at: nowIso })
+    .eq('conversation_id', cid)
+    .eq('user_id', me.id);
+
+  if(e1){
+    alert('[清除失败]\n' + e1.message + '\ncode: ' + e1.code);
+    toast('清除失败：' + e1.message, true);
+    return;
+  }
+
+  // 2. 仅清空记录
+  if(!alsoDeleteConv){
+    activeConv.cleared_at = nowIso;
+    msgs = [];
+    $('msgs').innerHTML = '<div class="tsep">记录已清空</div>';
+    await loadConversations();
+    toast('聊天记录已清空（仅你这边）');
+    return;
+  }
+
+  // 3. 从我的列表移除
+  const { error: e2 } = await sb.from('conversation_members')
+    .delete()
+    .eq('conversation_id', cid)
+    .eq('user_id', me.id);
+
+  if(e2){
+    alert('[移除失败]\n' + e2.message + '\ncode: ' + e2.code);
+    toast('移除失败：' + e2.message, true);
+    return;
+  }
+
+  msgs = [];
+  activeConv = null;
+  $('msgs').innerHTML = '';
+  $('chatMain').classList.add('hidden');
+  $('chatMain').style.display = 'none';
+  $('chatWelcome').classList.remove('hidden');
+  $('app').classList.remove('chat-open');
+
+  await loadConversations();
+  toast('已从你的列表移除');
+}
 
 window.addEventListener('resize', ()=>{
   if(innerWidth>860) $('app').classList.remove('chat-open');
