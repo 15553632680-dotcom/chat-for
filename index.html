@@ -862,10 +862,14 @@ function renderSettings(){
   body.innerHTML=`
     <div class="profile-box">
       ${avatarHTML(avName, me&&me.avatar_url)}
-      <div style="font-size:17px;font-weight:600">${esc(avName)}</div>
+      <div style="font-size:17px;font-weight:600" id="myDisplayName">${esc(avName)}</div>
       <div style="font-size:13px;color:var(--sub)">@${esc(me?me.username:'')}</div>
     </div>
     <div style="padding:0 14px">
+      <div class="setting-row" id="rowNickname">
+        <span>修改昵称</span>
+        <span style="color:var(--sub)">${esc(avName)} ›</span>
+      </div>
       <div class="setting-row">
         <span>外观</span>
         <div class="seg" id="themeSeg">
@@ -890,12 +894,71 @@ function renderSettings(){
     };
   });
 
+  $('rowNickname').onclick=openEditNickname;
+
   $('rowLogout').onclick=async()=>{
     if(!confirm('确定退出登录？')) return;
     await sb.auth.signOut();
     teardown();
     $('authMsg').textContent='';
   };
+}
+
+/* ===== 修改昵称（支持中文） ===== */
+function openEditNickname(){
+  const host=$('modalHost');
+  host.innerHTML=`<div class="modal"><div class="modal-card">
+    <h3>修改昵称</h3>
+    <div class="field">
+      <label>昵称（可用中文，2-20 个字）</label>
+      <input id="nickInput" maxlength="20" placeholder="例如 小明的微聊"
+             value="${esc((me&&(me.display_name||me.username))||'')}" autocomplete="off"/>
+    </div>
+    <div class="hint">昵称会显示给你的好友。用户名 @${esc(me?me.username:'')} 不变，加好友仍然用它。</div>
+    <div class="row">
+      <button class="btn btn-sec" id="nickCancel">取消</button>
+      <button class="btn" id="nickSave">保存</button>
+    </div>
+  </div></div>`;
+
+  const close=()=>host.innerHTML='';
+  $('nickCancel').onclick=close;
+  host.querySelector('.modal').onclick=e=>{ if(e.target.classList.contains('modal')) close(); };
+
+  const inp=$('nickInput');
+  inp.focus();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+
+  const save=async()=>{
+    const val=inp.value.trim();
+    if(!val){ toast('昵称不能为空', true); return; }
+    if(val.length<2){ toast('昵称至少 2 个字', true); return; }
+    if(val.length>20){ toast('昵称最多 20 个字', true); return; }
+
+    const btn=$('nickSave');
+    btn.disabled=true; btn.textContent='保存中…';
+
+    const { data, error } = await sb.from('profiles')
+      .update({ display_name: val })
+      .eq('id', me.id)
+      .select()
+      .maybeSingle();
+
+    if(error){
+      btn.disabled=false; btn.textContent='保存';
+      toast('修改失败：'+translateErr(error.message), true);
+      return;
+    }
+
+    me.display_name = (data&&data.display_name) || val;
+    close();
+    toast('昵称已更新');
+    renderSettings();
+    if(view==='chats') renderList();
+  };
+
+  $('nickSave').onclick=save;
+  inp.addEventListener('keydown', e=>{ if(e.key==='Enter') save(); });
 }
 
 /* ===== 导航 ===== */
