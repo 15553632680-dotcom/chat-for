@@ -358,15 +358,33 @@ sb.auth.onAuthStateChange(async (ev, session)=>{
 
 async function boot(user){
   try{
-    let { data: prof } = await sb.from('profiles').select('*').eq('id', user.id).maybeSingle();
+    let { data: prof, error: e1 } = await sb.from('profiles').select('*').eq('id', user.id).maybeSingle();
+
+    if(e1){
+      alert('【查询资料失败】\n' + e1.message + '\ncode: ' + e1.code);
+      toast('查询失败：'+e1.message, true);
+      return;
+    }
+
     if(!prof){
       const uname = user.user_metadata?.username || (user.email||'').split('@')[0] || ('u'+user.id.slice(0,6));
-      const { data: created } = await sb.from('profiles')
+      const { data: created, error: e2 } = await sb.from('profiles')
         .insert({ id:user.id, username:uname, display_name:uname })
         .select().maybeSingle();
+
+      if(e2){
+        alert('【建档失败】\n' + e2.message + '\ncode: ' + e2.code + '\ndetails: ' + (e2.details||'') + '\nhint: ' + (e2.hint||''));
+        toast('建档失败：'+e2.message, true);
+        return;
+      }
       prof = created;
     }
-    if(!prof){ toast('读取用户资料失败', true); return; }
+
+    if(!prof){
+      alert('【资料为空】\n查询和插入都返回 null，通常是被 RLS 策略拦了。');
+      toast('读取用户资料失败', true);
+      return;
+    }
     me = prof;
 
     $('auth').classList.add('hidden');
@@ -376,6 +394,7 @@ async function boot(user){
     await loadConversations();
     subscribeRealtime();
   }catch(e){
+    alert('【异常】\n' + e.message);
     toast(translateErr(e.message), true);
     console.error(e);
   }
