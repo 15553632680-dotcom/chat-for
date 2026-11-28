@@ -393,6 +393,7 @@ async function boot(user){
     await loadFriends();
     await loadConversations();
     subscribeRealtime();
+    startPolling();
   }catch(e){
     alert('【异常】\n' + e.message);
     toast(translateErr(e.message), true);
@@ -404,6 +405,7 @@ function teardown(){
   me=null; convs=[]; friends=[]; requests=[]; outgoing=[]; activeConv=null; msgs=[];
   if(realtimeCh){ sb.removeChannel(realtimeCh); realtimeCh=null; }
   if(friendsCh){ sb.removeChannel(friendsCh); friendsCh=null; }
+  if(pollTimer){ clearInterval(pollTimer); pollTimer=null; }
   $('app').classList.add('hidden');
   $('auth').classList.remove('hidden');
 }
@@ -489,6 +491,20 @@ async function loadConversations(){
     return { ...c, other: otherRow?pmap[otherRow.user_id]:null, last, unread };
   });
 
+  // 【去重】同一个人只保留一个会话：优先保留有消息的、创建时间早的
+  const seen = {};
+  convs = convs.filter(c=>{
+    const key = c.other ? c.other.id : ('empty-'+c.id);
+    const prev = seen[key];
+    if(!prev){ seen[key] = c; return true; }
+    // 比较：有消息 > 无消息；都有消息则取更新的
+    const prevHas = !!prev.last;
+    const curHas  = !!c.last;
+    if(curHas && !prevHas){ seen[key] = c; return true; }
+    if(curHas && prevHas && c.last.created_at > prev.last.created_at){ seen[key] = c; }
+    return false;
+  });
+
   updateMsgBadge();
   renderList();
   console.log('[loadConversations] 用时', Math.round(performance.now()-t0)+'ms', '会话数', convs.length);
@@ -503,26 +519,74 @@ function updateMsgBadge(){
 
 /* ===== 实时 ===== */
 function subscribeRealtime(){
-  if(realtimeCh) return;
-  realtimeCh = sb.channel('msgs-'+me.id)
-    .on('postgres_changes', { event:'INSERT', schema:'public', table:'messages' }, payload=>{
-      const m=payload.new;
-      if(activeConv && m.conversation_id===activeConv.id){
-        if(!msgs.some(x=>x.id===m.id)){
-          msgs.push(m);
-          appendMessage(m);
-          markRead(activeConv.id);
-        }
-      }
-      loadConversations();
-    })
-    .subscribe();
+  if(realtimeCh){
+    sb.removeChannel(realtimeCh);
+    realtimeCh = null;
+  }
 
-  friendsCh = sb.channel('fr-'+me.id)
-    .on('postgres_changes', { event:'*', schema:'public', table:'friendships' }, ()=>{
-      loadFriends();
-    })
+  realtimeCh = sb.channel('msgs-' + me.id + '-' + Date.now())
+    .on('postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'messages' },
+        payload => {
+          const m = payload.new;
+          console.log('[realtime] 收到新消息', m);
+
+          // 当前正打开这个会话 → 直接插入气泡
+          if(activeConv && m.conversation_id === activeConv.id){
+            if(!msgs.some(x => x.id === m.id)){
+              msgs.push(m);
+              appendMessage(m);
+              scrollBottom();
+              markRead(activeConv.id);
+            }
+          }
+          // 无论是否当前会话，都刷新列表（未读红点、最后消息）
+          loadConversations();
+        })
+    .subscribe((status, err) => {
+      console.log('[realtime] 订阅状态:', status, err || '');
+      if(status === 'SUBSCRIBED'){
+        console.log('[realtime] ✅ 已连接');
+      } else if(status === 'CHANNEL_ERROR' || status === 'TIMED_OUT'){
+        console.warn('[realtime] ❌ 连接失败，5 秒后重试');
+        setTimeout(() => { if(me) subscribeRealtime(); }, 5000);
+      }
+    });
+
+  friendsCh = sb.channel('fr-' + me.id + '-' + Date.now())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' },
+        () => { loadFriends(); })
     .subscribe();
+}
+
+/* 兜底：定时对比，防止 Realtime 漏推 */
+let pollTimer = null;
+function startPolling(){
+  if(pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    if(!activeConv || !me) return;
+    if(document.hidden) return;   // 页面不可见时跳过
+
+    const cid = activeConv.id;
+    const { data } = await sb.from('messages')
+      .select('*').eq('conversation_id', cid)
+      .order('created_at', { ascending: false }).limit(20);
+
+    if(!data || !data.length) return;
+    if(activeConv?.id !== cid) return;
+
+    const known = new Set(msgs.map(x => x.id));
+    const fresh = data.filter(m => !known.has(m.id)).reverse();
+    if(fresh.length){
+      console.log('[poll] 补到', fresh.length, '条漏掉的消息');
+      fresh.forEach(m => {
+        msgs.push(m);
+        appendMessage(m);
+      });
+      scrollBottom();
+      markRead(cid);
+    }
+  }, 4000);
 }
 
 /* ===== 列表渲染 ===== */
@@ -817,6 +881,7 @@ function appendMessage(m){
 
   const row=document.createElement('div');
   row.className='msg'+(mine?' mine':'');
+  row.dataset.mid = m.id;
   row.innerHTML=`${avatarHTML(nm, who.avatar_url)}${inner}`;
   $('msgs').appendChild(row);
 
@@ -839,25 +904,46 @@ async function sendText(){
   if(!text || !activeConv) return;
   ta.value=''; autosize(); $('btnSend').disabled=true;
 
-  const payload = {
-    conversation_id: activeConv.id, sender_id: me.id,
-    content: text, type: 'text'
-  };
+  const convId = activeConv.id;
 
-  const { data, error } = await sb.from('messages')
-    .insert(payload).select().maybeSingle();
+  // 1) 先在界面上显示（生成临时 id，立刻可见）
+  const tempId = 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2,7);
+  const optimistic = {
+    id: tempId,
+    conversation_id: convId,
+    sender_id: me.id,
+    content: text,
+    type: 'text',
+    created_at: new Date().toISOString(),
+    _pending: true
+  };
+  pushLocalMessage(optimistic);
+
+  // 2) 后台写入数据库
+  const { data, error } = await sb.from('messages').insert({
+    conversation_id: convId, sender_id: me.id,
+    content: text, type: 'text'
+  }).select().maybeSingle();
 
   if(error){
-    toast(translateErr(error.message), true);
-    ta.value=text;
+    // 失败：标记红色并提示
+    const el = document.querySelector(`[data-mid="${tempId}"]`);
+    if(el) el.style.opacity='.45';
+    toast('发送失败：'+translateErr(error.message), true);
     $('btnSend').disabled=false;
     return;
   }
 
-  // 立刻本地显示，不等订阅回传
-  if(data) pushLocalMessage(data);
+  // 3) 成功后用真实 id 替换临时消息
+  if(data){
+    const idx = msgs.findIndex(x=>x.id===tempId);
+    if(idx>=0){ msgs[idx] = data; }
+    const el = document.querySelector(`[data-mid="${tempId}"]`);
+    if(el) el.dataset.mid = data.id;
+  }
 
-  await touchConversation(activeConv.id);
+  // 4) 后台更新会话时间，不阻塞
+  touchConversation(convId);
 }
 
 /* 本地插入一条消息并滚动到底部 */
@@ -878,20 +964,64 @@ async function uploadAndSend(file, kind){
   if(!activeConv) return;
   if(file.size > 25*1024*1024){ toast('文件太大，最大 25MB', true); return; }
 
+  const convId = activeConv.id;
+
+  // 1) 立刻在界面显示占位气泡（用本地对象的 URL，边传边看）
+  const tempId = 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2,7);
+  let previewUrl = null;
+  if(kind === 'image'){
+    try{ previewUrl = URL.createObjectURL(file); }catch(e){}
+  }
+
+  const optimistic = {
+    id: tempId,
+    conversation_id: convId,
+    sender_id: me.id,
+    content: null,
+    type: kind,
+    file_url: previewUrl || '',
+    file_name: file.name,
+    file_size: file.size,
+    created_at: new Date().toISOString(),
+    _pending: true
+  };
+  pushLocalMessage(optimistic);
+  scrollBottom();
   toast('上传中…');
-  const safe = file.name.replace(/[^\w.\-\u4e00-\u9fa5]/g,'_');
-  const path = `${me.id}/${Date.now()}_${safe}`;
+
+  // 路径只用 ASCII（中文名单独存数据库，不影响显示）
+  const ext = (file.name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0].toLowerCase();
+  const rand = Math.random().toString(36).slice(2, 10);
+  const path = `${me.id}/${Date.now()}_${rand}${ext}`;
 
   const { error: upErr } = await sb.storage.from(BUCKET).upload(path, file, {
     cacheControl: '31536000', upsert: false
   });
-  if(upErr){ toast('上传失败：'+upErr.message, true); return; }
+
+  if(upErr){
+    const el = document.querySelector(`[data-mid="${tempId}"]`);
+    if(el) el.style.opacity='.45';
+    toast('上传失败：'+upErr.message, true);
+    return;
+  }
 
   const { data: pub } = sb.storage.from(BUCKET).getPublicUrl(path);
   const url = pub.publicUrl;
 
+  // 2) 本地气泡换成真实地址（立即生效，不等服务器）
+  const el = document.querySelector(`[data-mid="${tempId}"]`);
+  if(el){
+    const img = el.querySelector('img[data-full]');
+    if(img){ img.src = url; img.dataset.full = url; }
+    const a = el.querySelector('a.filelink');
+    if(a){ a.href = url; }
+  }
+  const idx = msgs.findIndex(x=>x.id===tempId);
+  if(idx >= 0) msgs[idx].file_url = url;
+
+  // 3) 写入数据库
   const { data: msgRow, error } = await sb.from('messages').insert({
-    conversation_id: activeConv.id, sender_id: me.id,
+    conversation_id: convId, sender_id: me.id,
     content: null,
     type: kind,
     file_url: url,
@@ -899,11 +1029,21 @@ async function uploadAndSend(file, kind){
     file_size: file.size
   }).select().maybeSingle();
 
-  if(error){ toast(translateErr(error.message), true); return; }
+  if(error){
+    if(el) el.style.opacity='.45';
+    toast('发送失败：'+translateErr(error.message), true);
+    return;
+  }
 
-  if(msgRow) pushLocalMessage(msgRow);
+  if(msgRow){
+    const i2 = msgs.findIndex(x=>x.id===tempId);
+    if(i2 >= 0) msgs[i2] = msgRow;
+    const e2 = document.querySelector(`[data-mid="${tempId}"]`);
+    if(e2) e2.dataset.mid = msgRow.id;
+  }
 
-  await touchConversation(activeConv.id);
+  // 4) 后台更新会话时间
+  touchConversation(convId);
   toast('已发送');
 }
 
