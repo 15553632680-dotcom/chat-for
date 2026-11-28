@@ -212,8 +212,8 @@ input,textarea{font-family:inherit}
   </div>
 </div>
 
-<input type="file" id="filePicker" class="hidden" accept="image/*"/>
-<input type="file" id="anyPicker" class="hidden"/>
+<input type="file" id="filePicker" class="hidden" accept="image/*" multiple/>
+<input type="file" id="anyPicker" class="hidden" multiple/>
 <div id="modalHost"></div>
 <div id="lightbox" class="hidden"><span class="close">×</span><img id="lightboxImg" alt=""/></div>
 <div id="toast" class="hidden"></div>
@@ -266,7 +266,7 @@ function toast(msg, isErr){
 /* ===== 状态 ===== */
 let me=null, convs=[], friends=[], requests=[], outgoing=[];
 let activeConv=null, msgs=[], view='chats';
-let realtimeCh=null, friendsCh=null;
+let realtimeCh=null, friendsCh=null, readCh=null;
 let themeMode = localStorage.getItem('theme') || 'auto';
 
 function applyTheme(){
@@ -406,6 +406,7 @@ function teardown(){
   me=null; convs=[]; friends=[]; requests=[]; outgoing=[]; activeConv=null; msgs=[];
   if(realtimeCh){ sb.removeChannel(realtimeCh); realtimeCh=null; }
   if(friendsCh){ sb.removeChannel(friendsCh); friendsCh=null; }
+  if(readCh){ sb.removeChannel(readCh); readCh=null; }
   if(pollTimer){ clearInterval(pollTimer); pollTimer=null; }
   $('app').classList.add('hidden');
   $('auth').classList.remove('hidden');
@@ -563,6 +564,23 @@ function subscribeRealtime(){
   friendsCh = sb.channel('fr-' + me.id + '-' + Date.now())
     .on('postgres_changes', { event: '*', schema: 'public', table: 'friendships' },
         () => { loadFriends(); })
+    .subscribe();
+
+  // 监听已读回执
+  readCh = sb.channel('rd-' + me.id + '-' + Date.now())
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'message_reads' },
+        payload => {
+          const r = payload.new;
+          // 别人读了我的消息
+          if(r.user_id !== me.id && activeConv){
+            const idx = msgs.findIndex(m => m.id === r.message_id);
+            if(idx >= 0){
+              msgs[idx]._read = true;
+              const el = document.querySelector(`[data-mid="${r.message_id}"] .readmark`);
+              if(el) el.textContent = '已读';
+            }
+          }
+        })
     .subscribe();
 }
 
@@ -834,6 +852,15 @@ async function openConversation(cid){
   const { data } = await q.order('created_at',{ascending:true});
   msgs = data || [];
 
+  // 读取这些消息的已读状态
+  if(msgs.length){
+    const ids = msgs.map(m => m.id);
+    const { data: reads } = await sb.from('message_reads')
+      .select('message_id,user_id').in('message_id', ids);
+    const readSet = new Set((reads||[]).filter(r => r.user_id !== me.id).map(r => r.message_id));
+    msgs.forEach(m => { m._read = readSet.has(m.id); });
+  }
+
   // 如果用户已经切到别的会话，丢弃这次结果
   if(!activeConv || activeConv.id !== cid) return;
 
@@ -864,6 +891,16 @@ async function markRead(cid){
   await sb.from('conversation_members')
     .update({ last_read_at: new Date().toISOString() })
     .eq('conversation_id', cid).eq('user_id', me.id);
+
+  // 把对方发来的消息标记为已读
+  const others = msgs.filter(m => m.sender_id !== me.id && !m._read);
+  if(others.length){
+    const rows = others.map(m => ({ message_id: m.id, user_id: me.id }));
+    await sb.from('message_reads').insert(rows).select().maybeSingle()
+      .then(r => { if(r.error) console.warn('已读回执失败', r.error.message); });
+    others.forEach(m => { m._read = true; });
+  }
+
   const c=convs.find(x=>x.id===cid);
   if(c){ c.unread=0; updateMsgBadge(); renderList(); }
 }
@@ -890,7 +927,15 @@ function appendMessage(m){
   const row=document.createElement('div');
   row.className='msg'+(mine?' mine':'');
   row.dataset.mid = m.id;
-  row.innerHTML=`${avatarHTML(nm, who.avatar_url)}${inner}`;
+
+  // 自己发的消息：附加"已读/未读"标记
+  let readMark = '';
+  if(mine){
+    readMark = '<div class="readmark" style="font-size:11px;color:var(--sub);margin-top:4px;text-align:right">'
+      + (m._read ? '已读' : '未读') + '</div>';
+  }
+
+  row.innerHTML = `${avatarHTML(nm, who.avatar_url)}<div style="display:flex;flex-direction:column;align-items:${mine?'flex-end':'flex-start'};min-width:0">${inner}${readMark}</div>`;
   $('msgs').appendChild(row);
 
   const img=row.querySelector('img[data-full]');
@@ -968,7 +1013,7 @@ async function touchConversation(cid){
     .update({ last_message_at: new Date().toISOString() }).eq('id', cid);
 }
 
-async function uploadAndSend(file, kind){
+async function uploadAndSend(file, kind, silent){
   if(!activeConv) return;
   if(file.size > 25*1024*1024){ toast('文件太大，最大 25MB', true); return; }
 
@@ -995,7 +1040,7 @@ async function uploadAndSend(file, kind){
   };
   pushLocalMessage(optimistic);
   scrollBottom();
-  toast('上传中…');
+  if(!silent) toast('上传中…');
 
   // 路径只用 ASCII（中文名单独存数据库，不影响显示）
   const ext = (file.name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0].toLowerCase();
@@ -1052,7 +1097,7 @@ async function uploadAndSend(file, kind){
 
   // 4) 后台更新会话时间
   touchConversation(convId);
-  toast('已发送');
+  if(!silent) toast('已发送');
 }
 
 function autosize(){
@@ -1074,15 +1119,40 @@ $('btnImg').onclick=()=>$('filePicker').click();
 $('btnFile').onclick=()=>$('anyPicker').click();
 
 $('filePicker').onchange=async e=>{
-  const f=e.target.files&&e.target.files[0];
+  const files = Array.from(e.target.files || []);
   e.target.value='';
-  if(f) await uploadAndSend(f,'image');
+  if(files.length) await uploadMany(files, 'image');
 };
 $('anyPicker').onchange=async e=>{
-  const f=e.target.files&&e.target.files[0];
+  const files = Array.from(e.target.files || []);
   e.target.value='';
-  if(f) await uploadAndSend(f,'file');
+  if(files.length) await uploadMany(files, 'file');
 };
+
+/* 批量上传：逐个上传并显示进度 */
+async function uploadMany(files, kind){
+  const total = files.length;
+  if(total === 1){
+    await uploadAndSend(files[0], kind);
+    return;
+  }
+
+  for(let i = 0; i < total; i++){
+    const f = files[i];
+    if(f.size > 25*1024*1024){
+      toast(`「${f.name}」超过 25MB，已跳过`, true);
+      continue;
+    }
+    toast(`上传 ${i+1}/${total}：${f.name.slice(0, 16)}…`);
+    try{
+      await uploadAndSend(f, kind, true);   // 静默模式，不逐条弹提示
+    }catch(err){
+      console.warn('上传失败', f.name, err);
+    }
+    await new Promise(r => setTimeout(r, 150));  // 稍作间隔，避免刷屏
+  }
+  toast(`已发送 ${total} 个文件`);
+}
 
 $('lightbox').onclick=()=>{
   $('lightbox').classList.add('hidden');
@@ -1095,11 +1165,18 @@ function renderSettings(){
   const avName = me ? (me.display_name||me.username) : '?';
   body.innerHTML=`
     <div class="profile-box">
-      ${avatarHTML(avName, me&&me.avatar_url)}
+      <div id="avatarWrap" style="position:relative;cursor:pointer">
+        ${avatarHTML(avName, me&&me.avatar_url)}
+        <span style="position:absolute;right:-4px;bottom:-4px;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:14px;display:flex;align-items:center;justify-content:center;border:2px solid var(--panel)">📷</span>
+      </div>
       <div style="font-size:17px;font-weight:600" id="myDisplayName">${esc(avName)}</div>
       <div style="font-size:13px;color:var(--sub)">@${esc(me?me.username:'')}</div>
     </div>
     <div style="padding:0 14px">
+      <div class="setting-row" id="rowAvatar">
+        <span>更换头像</span>
+        <span style="color:var(--sub)">›</span>
+      </div>
       <div class="setting-row" id="rowNickname">
         <span>修改昵称</span>
         <span style="color:var(--sub)">${esc(avName)} ›</span>
@@ -1130,12 +1207,96 @@ function renderSettings(){
 
   $('rowNickname').onclick=openEditNickname;
 
+  $('rowAvatar').onclick=pickAvatar;
+  $('avatarWrap').onclick=pickAvatar;
+
   $('rowLogout').onclick=async()=>{
     if(!confirm('确定退出登录？')) return;
     await sb.auth.signOut();
     teardown();
     $('authMsg').textContent='';
   };
+}
+
+/* ===== 上传头像 ===== */
+function pickAvatar(){
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'image/*';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    if (f.size > 5 * 1024 * 1024){ toast('头像不能超过 5MB', true); return; }
+
+    toast('上传中…');
+
+    // 压缩成 256x256 的 jpeg，节省流量
+    let blob = f;
+    try{
+      blob = await shrinkImage(f, 256);
+    }catch(e){ console.warn('压缩失败，用原图', e); }
+
+    const ext = f.name.match(/\.[A-Za-z0-9]+$/) ? '.jpg' : '.jpg';
+    const path = `${me.id}/${Date.now()}${ext}`;
+
+    const { error: upErr } = await sb.storage.from('avatars')
+      .upload(path, blob, { cacheControl: '31536000', upsert: true, contentType: 'image/jpeg' });
+
+    if (upErr){
+      alert('[头像上传失败]\n' + upErr.message);
+      toast('上传失败：' + upErr.message, true);
+      return;
+    }
+
+    const { data: pub } = sb.storage.from('avatars').getPublicUrl(path);
+    const url = pub.publicUrl;
+
+    const { error: dbErr } = await sb.from('profiles')
+      .update({ avatar_url: url }).eq('id', me.id);
+
+    if (dbErr){
+      alert('[保存头像失败]\n' + dbErr.message + '\ncode: ' + dbErr.code);
+      return;
+    }
+
+    me.avatar_url = url;
+    toast('头像已更新');
+    renderSettings();
+    if (view === 'chats') renderList();
+  };
+  inp.click();
+}
+
+/* 用 canvas 压缩图片 */
+function shrinkImage(file, size){
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      try{
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+
+        // 居中裁剪成正方形
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+
+        canvas.toBlob(b => {
+          URL.revokeObjectURL(url);
+          b ? resolve(b) : reject(new Error('toBlob 失败'));
+        }, 'image/jpeg', 0.85);
+      }catch(e){
+        URL.revokeObjectURL(url);
+        reject(e);
+      }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('图片加载失败')); };
+    img.src = url;
+  });
 }
 
 /* ===== 修改昵称（支持中文） ===== */
