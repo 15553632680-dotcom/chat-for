@@ -680,17 +680,28 @@ async function startChatWith(friendId){
   const existing=convs.find(c=>c.other&&c.other.id===friendId);
   if(existing){ openConversation(existing.id); return; }
 
-  const { data: conv, error } = await sb.from('conversations').insert({}).select().maybeSingle();
-  if(error||!conv){ toast('创建会话失败：'+translateErr(error&&error.message), true); return; }
+  // 前端生成 id，避免 insert 后 select 被 RLS 拦截返回 null
+  const newId = (crypto.randomUUID && crypto.randomUUID()) ||
+    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c=>{
+      const r=Math.random()*16|0, v=c==='x'?r:(r&0x3|0x8);
+      return v.toString(16);
+    });
+
+  const now = new Date().toISOString();
+
+  const { error: e1 } = await sb.from('conversations').insert({
+    id: newId, created_at: now, last_message_at: now
+  });
+  if(e1){ toast('创建会话失败：'+translateErr(e1.message), true); return; }
 
   const { error: e2 } = await sb.from('conversation_members').insert([
-    { conversation_id: conv.id, user_id: me.id },
-    { conversation_id: conv.id, user_id: friendId }
+    { conversation_id: newId, user_id: me.id,     last_read_at: now },
+    { conversation_id: newId, user_id: friendId,  last_read_at: now }
   ]);
   if(e2){ toast('创建会话失败：'+translateErr(e2.message), true); return; }
 
   await loadConversations();
-  openConversation(conv.id);
+  openConversation(newId);
 }
 
 async function openConversation(cid){
