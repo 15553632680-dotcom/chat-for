@@ -445,42 +445,53 @@ function updateReqBadge(){
 
 /* ===== 会话 ===== */
 async function loadConversations(){
+  const t0 = performance.now();
   const { data: mem } = await sb.from('conversation_members')
     .select('conversation_id,last_read_at').eq('user_id', me.id);
   const ids=(mem||[]).map(x=>x.conversation_id);
   if(!ids.length){ convs=[]; renderList(); updateMsgBadge(); return; }
 
-  const { data: cs } = await sb.from('conversations')
-    .select('*').in('id', ids).order('last_message_at',{ascending:false});
-  const list = cs||[];
+  // 并行：会话列表 + 全部成员
+  const [csRes, allMemRes] = await Promise.all([
+    sb.from('conversations').select('*').in('id', ids).order('last_message_at',{ascending:false}),
+    sb.from('conversation_members').select('conversation_id,user_id').in('conversation_id', ids)
+  ]);
 
-  const { data: allMem } = await sb.from('conversation_members')
-    .select('conversation_id,user_id').in('conversation_id', ids);
+  const list = csRes.data || [];
+  const allMem = allMemRes.data || [];
 
-  const otherIds=[...new Set((allMem||[]).filter(x=>x.user_id!==me.id).map(x=>x.user_id))];
+  const otherIds=[...new Set(allMem.filter(x=>x.user_id!==me.id).map(x=>x.user_id))];
   let pmap={};
   if(otherIds.length){
     const { data: ps } = await sb.from('profiles').select('*').in('id', otherIds);
     pmap=Object.fromEntries((ps||[]).map(p=>[p.id,p]));
   }
 
+  // 一次性拉所有会话的最新消息（避免逐个查询）
+  const lastMap = {};
+  if(ids.length){
+    const { data: recent } = await sb.from('messages')
+      .select('*').in('conversation_id', ids)
+      .order('created_at',{ascending:false}).limit(300);
+    (recent||[]).forEach(m=>{
+      if(!lastMap[m.conversation_id]) lastMap[m.conversation_id] = m;
+    });
+  }
+
   const readMap=Object.fromEntries((mem||[]).map(x=>[x.conversation_id, x.last_read_at]));
 
-  convs = await Promise.all(list.map(async c=>{
-    const otherRow=(allMem||[]).find(x=>x.conversation_id===c.id && x.user_id!==me.id);
-    const { data: last } = await sb.from('messages').select('*')
-      .eq('conversation_id', c.id).order('created_at',{ascending:false}).limit(1).maybeSingle();
+  convs = list.map(c=>{
+    const otherRow = allMem.find(x=>x.conversation_id===c.id && x.user_id!==me.id);
+    const last = lastMap[c.id] || null;
     const since = readMap[c.id] || '1970-01-01T00:00:00Z';
-    const { count } = await sb.from('messages')
-      .select('*',{count:'exact', head:true})
-      .eq('conversation_id', c.id)
-      .neq('sender_id', me.id)
-      .gt('created_at', since);
-    return { ...c, other: otherRow?pmap[otherRow.user_id]:null, last: last||null, unread: count||0 };
-  }));
+    // 未读数本地计算，不再发请求
+    const unread = last && last.sender_id!==me.id && last.created_at>since ? 1 : 0;
+    return { ...c, other: otherRow?pmap[otherRow.user_id]:null, last, unread };
+  });
 
   updateMsgBadge();
   renderList();
+  console.log('[loadConversations] 用时', Math.round(performance.now()-t0)+'ms', '会话数', convs.length);
 }
 
 function updateMsgBadge(){
@@ -694,16 +705,10 @@ async function startChatWith(friendId){
         .eq('user_id', friendId);
 
       if(both && both.length){
-        // 已存在 → 直接打开
+        // 已存在 → 直接打开（不等列表）
         const cid = both[0].conversation_id;
-        await loadConversations();
-        if(convs.some(c=>c.id===cid)){
-          openConversation(cid);
-        } else {
-          // 列表没取到，兜底手动加载一次
-          await loadConversations();
-          openConversation(cid);
-        }
+        openConversation(cid);      // 立即切换界面
+        loadConversations();        // 后台刷新列表，不阻塞
         return;
       }
     }
@@ -737,21 +742,33 @@ async function startChatWith(friendId){
 }
 
 async function openConversation(cid){
-  const c=convs.find(x=>x.id===cid);
-  if(!c) return;
-  activeConv=c;
+  const c = convs.find(x=>x.id===cid);
+  activeConv = c || { id: cid, other: null };
 
-  const name = c.other ? (c.other.display_name||c.other.username) : '未知用户';
-  $('chatTitle').textContent=name;
-  $('chatStatus').textContent='@'+(c.other?c.other.username:'');
+  // 立刻切换界面（不等任何网络请求）
+  const name = activeConv.other
+    ? (activeConv.other.display_name || activeConv.other.username)
+    : '聊天';
+  $('chatTitle').textContent = name;
+  $('chatStatus').textContent = activeConv.other ? '@'+activeConv.other.username : '';
   $('chatWelcome').classList.add('hidden');
   $('chatMain').classList.remove('hidden');
   $('chatMain').style.display='flex';
   if(innerWidth<=860) $('app').classList.add('chat-open');
+  $('msgs').innerHTML = '<div class="tsep">加载中…</div>';
 
+  // 后台加载消息
   const { data } = await sb.from('messages').select('*')
     .eq('conversation_id', cid).order('created_at',{ascending:true});
-  msgs=data||[];
+  msgs = data || [];
+
+  // 如果用户已经切到别的会话，丢弃这次结果
+  if(!activeConv || activeConv.id !== cid) return;
+
+  // 会话信息不全时，补一次（后台）
+  if(activeConv.other === null && !c){
+    loadConversations();
+  }
 
   $('msgs').innerHTML='';
   let lastT=0;
@@ -822,12 +839,34 @@ async function sendText(){
   if(!text || !activeConv) return;
   ta.value=''; autosize(); $('btnSend').disabled=true;
 
-  const { error } = await sb.from('messages').insert({
+  const payload = {
     conversation_id: activeConv.id, sender_id: me.id,
     content: text, type: 'text'
-  });
-  if(error){ toast(translateErr(error.message), true); ta.value=text; return; }
+  };
+
+  const { data, error } = await sb.from('messages')
+    .insert(payload).select().maybeSingle();
+
+  if(error){
+    toast(translateErr(error.message), true);
+    ta.value=text;
+    $('btnSend').disabled=false;
+    return;
+  }
+
+  // 立刻本地显示，不等订阅回传
+  if(data) pushLocalMessage(data);
+
   await touchConversation(activeConv.id);
+}
+
+/* 本地插入一条消息并滚动到底部 */
+function pushLocalMessage(m){
+  if(!m) return;
+  if(msgs.some(x=>x.id===m.id)) return;
+  msgs.push(m);
+  appendMessage(m);
+  scrollBottom();
 }
 
 async function touchConversation(cid){
@@ -851,15 +890,19 @@ async function uploadAndSend(file, kind){
   const { data: pub } = sb.storage.from(BUCKET).getPublicUrl(path);
   const url = pub.publicUrl;
 
-  const { error } = await sb.from('messages').insert({
+  const { data: msgRow, error } = await sb.from('messages').insert({
     conversation_id: activeConv.id, sender_id: me.id,
     content: null,
     type: kind,
     file_url: url,
     file_name: file.name,
     file_size: file.size
-  });
+  }).select().maybeSingle();
+
   if(error){ toast(translateErr(error.message), true); return; }
+
+  if(msgRow) pushLocalMessage(msgRow);
+
   await touchConversation(activeConv.id);
   toast('已发送');
 }
