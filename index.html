@@ -611,7 +611,40 @@ function startPolling(){
       scrollBottom();
       markRead(cid);
     }
-  }, 4000);
+
+    // 【新增】同步已读状态：查我发出的消息谁读了
+    await syncReadState(cid);
+  }, 3000);
+}
+
+/* 单独同步已读状态 */
+async function syncReadState(cid){
+  // 只关心我发出的、还没标记已读的消息
+  const mine = msgs.filter(m => m.sender_id === me.id && !m._read);
+  if(!mine.length) return;
+
+  const ids = mine.map(m => m.id);
+  const { data: reads, error } = await sb.from('message_reads')
+    .select('message_id,user_id')
+    .in('message_id', ids)
+    .neq('user_id', me.id);
+
+  if(error){ console.warn('[已读同步] 查询失败', error.message); return; }
+  if(!reads || !reads.length) return;
+
+  const readSet = new Set(reads.map(r => r.message_id));
+  let changed = 0;
+
+  mine.forEach(m => {
+    if(readSet.has(m.id)){
+      m._read = true;
+      const el = document.querySelector(`[data-mid="${m.id}"] .readmark`);
+      if(el){ el.textContent = '已读'; }
+      changed++;
+    }
+  });
+
+  if(changed) console.log('[已读同步] 更新', changed, '条为已读');
 }
 
 /* ===== 列表渲染 ===== */
