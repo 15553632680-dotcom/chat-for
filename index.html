@@ -270,6 +270,7 @@ function toast(msg, isErr){
 let me=null, convs=[], friends=[], requests=[], outgoing=[];
 let activeConv=null, msgs=[], view='chats';
 let realtimeCh=null, friendsCh=null, readCh=null;
+let localSeq = 0;   // 本地消息排序序号
 let themeMode = localStorage.getItem('theme') || 'auto';
 
 function applyTheme(){
@@ -919,6 +920,7 @@ async function openConversation(cid){
     appendMessage(m);
   });
   scrollBottom();
+  watchChatHeight();
   markRead(cid);
   renderList();
 }
@@ -1006,6 +1008,29 @@ function scrollBottom(){
   requestAnimationFrame(()=>{ b.scrollTop=b.scrollHeight; });
 }
 
+/* 图片/文件加载后高度变化 → 如果本来在底部，就继续跟到底部 */
+let chatRO = null;
+function watchChatHeight(){
+  const b = $('chatBody');
+  if(!b) return;
+  if(chatRO) chatRO.disconnect();
+
+  // 记录"是否贴底"，容差 60px
+  let stickBottom = true;
+  b.addEventListener('scroll', () => {
+    const gap = b.scrollHeight - b.scrollTop - b.clientHeight;
+    stickBottom = gap < 60;
+  }, { passive: true });
+
+  chatRO = new ResizeObserver(() => {
+    if(stickBottom) b.scrollTop = b.scrollHeight;
+  });
+
+  // 监听内容容器的高度变化
+  const inner = $('msgs');
+  if(inner) chatRO.observe(inner);
+}
+
 /* ===== 发送消息 ===== */
 async function sendText(){
   const ta=$('msgInput');
@@ -1024,6 +1049,7 @@ async function sendText(){
     content: text,
     type: 'text',
     created_at: new Date().toISOString(),
+    _seq: ++localSeq,     // 本地排序序号，避免同毫秒错乱
     _pending: true
   };
   pushLocalMessage(optimistic);
@@ -1092,6 +1118,7 @@ async function uploadAndSend(file, kind, silent){
     file_name: file.name,
     file_size: file.size,
     created_at: new Date().toISOString(),
+    _seq: ++localSeq,     // 本地排序序号
     _pending: true
   };
   pushLocalMessage(optimistic);
