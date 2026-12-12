@@ -136,6 +136,24 @@ input,textarea{font-family:inherit}
 #toast{position:fixed;left:50%;bottom:88px;transform:translateX(-50%);background:rgba(0,0,0,.85);color:#fff;padding:10px 18px;border-radius:8px;font-size:14px;z-index:300;max-width:82vw;text-align:center;line-height:1.5}
 
 .back-btn{display:none}
+
+/* ===== 共享区 ===== */
+.share-tabs{display:flex;gap:6px;padding:0 14px 12px}
+.share-tabs button{flex:1;padding:9px;border-radius:8px;font-size:13px;background:var(--bg);border:1px solid var(--line);color:var(--text)}
+.share-tabs button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:10px;padding:0 14px 14px}
+.card{background:var(--bg);border-radius:10px;overflow:hidden;border:1px solid var(--line);position:relative}
+.card .thumb{height:88px;display:flex;align-items:center;justify-content:center;font-size:34px;background:rgba(128,128,128,.12);overflow:hidden}
+.card .thumb img{width:100%;height:100%;object-fit:cover}
+.card .thumb video{width:100%;height:100%;object-fit:cover}
+.card .meta{padding:7px 8px}
+.card .cname{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .csub{font-size:10px;color:var(--sub);margin-top:2px}
+.card .del{position:absolute;top:5px;right:5px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:13px;display:flex;align-items:center;justify-content:center}
+.upload-bar{display:flex;gap:8px;padding:0 14px 12px}
+.upload-bar button{flex:1;padding:10px;border-radius:9px;background:var(--accent);color:#fff;font-size:13px;font-weight:600}
+.upload-bar button.sec{background:var(--bg);color:var(--text);border:1px solid var(--line)}
+.share-empty{text-align:center;color:var(--sub);font-size:13px;padding:40px 20px;line-height:1.9}
 @media (max-width:860px){
   .rail{width:52px;flex:0 0 52px}
   .rail-btn{width:40px;height:40px;font-size:20px}
@@ -178,6 +196,7 @@ input,textarea{font-family:inherit}
   <div class="rail">
     <button class="rail-btn active" id="navChats" title="聊天">💬<span class="badge hidden" id="badgeMsg">0</span></button>
     <button class="rail-btn" id="navFriends" title="通讯录">👥<span class="badge hidden" id="badgeReq">0</span></button>
+    <button class="rail-btn" id="navShare" title="共享区">📁</button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="navSettings" title="设置">⚙️</button>
   </div>
@@ -1444,13 +1463,196 @@ function setView(v){
   view=v;
   $('navChats').classList.toggle('active', v==='chats');
   $('navFriends').classList.toggle('active', v==='friends');
+  $('navShare').classList.toggle('active', v==='share');
   $('navSettings').classList.toggle('active', v==='settings');
-  renderList();
+
+  if(v==='share'){
+    renderShare();          // 先渲染骨架
+    loadShareFiles();       // 后台拉数据
+  } else {
+    renderList();
+  }
   if(innerWidth<=860) $('app').classList.remove('chat-open');
 }
 $('navChats').onclick=()=>setView('chats');
 $('navFriends').onclick=()=>setView('friends');
+$('navShare').onclick=()=>setView('share');
 $('navSettings').onclick=()=>setView('settings');
+
+/* ===== 共享区 ===== */
+let shareFiles = [];
+let shareFilter = 'all';   // all | image | video | file
+
+async function loadShareFiles(){
+  const { data, error } = await sb.from('shared_files')
+    .select('*').order('created_at', { ascending: false }).limit(200);
+  if(error){ console.error(error); shareFiles = []; }
+  else shareFiles = data || [];
+  renderShare();
+}
+
+function renderShare(){
+  const body = $('listBody');
+  const title = $('listTitle');
+  title.textContent = '共享区';
+  $('listAction').classList.add('hidden');
+
+  const list = shareFilter === 'all'
+    ? shareFiles
+    : shareFiles.filter(f => f.type === shareFilter);
+
+  body.innerHTML = `
+    <div class="upload-bar">
+      <button id="upFile">＋ 上传文件</button>
+      <button class="sec" id="upRefresh">↻ 刷新</button>
+    </div>
+    <div class="share-tabs" id="shareTabs">
+      <button data-f="all"   class="${shareFilter==='all'?'on':''}">全部</button>
+      <button data-f="image" class="${shareFilter==='image'?'on':''}">图片</button>
+      <button data-f="video" class="${shareFilter==='video'?'on':''}">视频</button>
+      <button data-f="file"  class="${shareFilter==='file'?'on':''}">文件</button>
+    </div>
+    ${list.length ? `<div class="grid" id="shareGrid"></div>`
+      : `<div class="share-empty">还没有人分享文件<br/>点上面按钮上传第一个吧</div>`}
+  `;
+
+  $('upFile').onclick = pickShareUpload;
+  $('upRefresh').onclick = () => { toast('刷新中…'); loadShareFiles(); };
+
+  body.querySelectorAll('#shareTabs button').forEach(b=>{
+    b.onclick = () => { shareFilter = b.dataset.f; renderShare(); };
+  });
+
+  const grid = $('shareGrid');
+  if(grid){
+    list.forEach(f => {
+      const card = document.createElement('div');
+      card.className = 'card';
+
+      let thumb = '📄';
+      if(f.type === 'image') thumb = `<img src="${esc(f.url)}" loading="lazy" alt=""/>`;
+      else if(f.type === 'video') thumb = `<video src="${esc(f.url)}" preload="metadata" muted></video>`;
+
+      const canDel = f.uploader_id === me.id;
+      card.innerHTML = `
+        <div class="thumb">${thumb}</div>
+        <div class="meta">
+          <div class="cname" title="${esc(f.name)}">${esc(f.name)}</div>
+          <div class="csub">${sizeLabel(f.size)} · ${timeLabel(f.created_at)}</div>
+        </div>
+        ${canDel ? '<div class="del" title="删除">×</div>' : ''}
+      `;
+
+      card.onclick = () => openSharePreview(f);
+      const del = card.querySelector('.del');
+      if(del) del.onclick = async (e) => {
+        e.stopPropagation();
+        await deleteShareFile(f);
+      };
+
+      grid.appendChild(card);
+    });
+  }
+}
+
+function openSharePreview(f){
+  const host = $('modalHost');
+  let content = '';
+  if(f.type === 'image'){
+    content = `<img src="${esc(f.url)}" style="max-width:100%;border-radius:10px" alt=""/>`;
+  } else if(f.type === 'video'){
+    content = `<video src="${esc(f.url)}" controls autoplay style="max-width:100%;border-radius:10px"></video>`;
+  } else {
+    content = `<div style="text-align:center;padding:20px 0;font-size:48px">📄</div>`;
+  }
+
+  host.innerHTML = `<div class="modal"><div class="modal-card">
+    <h3 style="word-break:break-all">${esc(f.name)}</h3>
+    ${content}
+    <div class="hint">${sizeLabel(f.size)} · 上传于 ${fullTime(f.created_at)}</div>
+    <div class="row">
+      <button class="btn btn-sec" id="pvClose">关闭</button>
+      <button class="btn" id="pvDown">下载</button>
+    </div>
+  </div></div>`;
+
+  const close = () => host.innerHTML = '';
+  $('pvClose').onclick = close;
+  host.querySelector('.modal').onclick = e => { if(e.target.classList.contains('modal')) close(); };
+  $('pvDown').onclick = () => {
+    const a = document.createElement('a');
+    a.href = f.url;
+    a.download = f.name;
+    a.target = '_blank';
+    a.click();
+  };
+}
+
+function pickShareUpload(){
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.multiple = true;
+  inp.onchange = async () => {
+    const files = Array.from(inp.files || []);
+    if(!files.length) return;
+    await uploadToShared(files);
+  };
+  inp.click();
+}
+
+async function uploadToShared(files){
+  const total = files.length;
+  for(let i = 0; i < total; i++){
+    const f = files[i];
+    if(f.size > 50 * 1024 * 1024){
+      toast(`「${f.name}」超过 50MB，已跳过`, true);
+      continue;
+    }
+    toast(`上传 ${i+1}/${total}：${f.name.slice(0, 14)}…`);
+
+    const ext = (f.name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0].toLowerCase();
+    const rand = Math.random().toString(36).slice(2, 10);
+    const path = `${me.id}/${Date.now()}_${rand}${ext}`;
+
+    const { error: upErr } = await sb.storage.from('shared')
+      .upload(path, f, { cacheControl: '31536000', upsert: false });
+
+    if(upErr){ toast(`「${f.name}」上传失败：${upErr.message}`, true); continue; }
+
+    const { data: pub } = sb.storage.from('shared').getPublicUrl(path);
+
+    let type = 'file';
+    if(f.type.startsWith('image/')) type = 'image';
+    else if(f.type.startsWith('video/')) type = 'video';
+
+    const { error: dbErr } = await sb.from('shared_files').insert({
+      uploader_id: me.id,
+      name: f.name,
+      url: pub.publicUrl,
+      path: path,
+      size: f.size,
+      mimetype: f.type,
+      type: type
+    });
+
+    if(dbErr){ toast(`「${f.name}」记录失败：${dbErr.message}`, true); }
+    await new Promise(r => setTimeout(r, 120));
+  }
+  toast(`已上传 ${total} 个文件`);
+  await loadShareFiles();
+}
+
+async function deleteShareFile(f){
+  if(!confirm(`确定删除「${f.name}」吗？\n删除后所有人都看不到了。`)) return;
+
+  const { error: dbErr } = await sb.from('shared_files').delete().eq('id', f.id);
+  if(dbErr){ toast('删除失败：' + dbErr.message, true); return; }
+
+  await sb.storage.from('shared').remove([f.path]);
+
+  toast('已删除');
+  await loadShareFiles();
+}
 
 $('listAction').onclick=()=>{
   if(view==='chats'||view==='friends') openAddFriend();
