@@ -154,6 +154,44 @@ input,textarea{font-family:inherit}
 .upload-bar button{flex:1;padding:10px;border-radius:9px;background:var(--accent);color:#fff;font-size:13px;font-weight:600}
 .upload-bar button.sec{background:var(--bg);color:var(--text);border:1px solid var(--line)}
 .share-empty{text-align:center;color:var(--sub);font-size:13px;padding:40px 20px;line-height:1.9}
+
+/* ===== 朋友圈 ===== */
+.moments-wrap{padding-bottom:30px}
+.mo-cover{height:180px;background:linear-gradient(135deg,#2b5876,#4e4376);position:relative;display:flex;align-items:flex-end;padding:14px}
+.mo-cover .me{display:flex;align-items:center;gap:10px}
+.mo-cover .avatar{width:56px;height:56px;flex:0 0 56px;font-size:22px;border:2px solid rgba(255,255,255,.85);border-radius:10px}
+.mo-cover .mname{color:#fff;font-size:16px;font-weight:600;text-shadow:0 1px 3px rgba(0,0,0,.4)}
+.mo-pubbar{padding:12px 14px;border-bottom:1px solid var(--line)}
+.mo-pubbar button{width:100%;padding:11px;border-radius:9px;background:var(--accent);color:#fff;font-size:14px;font-weight:600}
+
+.mo-item{display:flex;gap:10px;padding:14px;border-bottom:1px solid var(--line)}
+.mo-item .avatar{width:42px;height:42px;flex:0 0 42px;font-size:17px;border-radius:8px}
+.mo-body{flex:1;min-width:0}
+.mo-name{font-size:15px;font-weight:600;color:#5b8cff}
+.mo-text{font-size:14px;line-height:1.55;margin:5px 0 8px;word-break:break-word;white-space:pre-wrap}
+.mo-grid{display:grid;gap:4px;margin-bottom:8px}
+.mo-grid.g1{grid-template-columns:minmax(0,190px)}
+.mo-grid.g2{grid-template-columns:repeat(2,minmax(0,1fr));max-width:250px}
+.mo-grid.g3{grid-template-columns:repeat(3,minmax(0,1fr));max-width:330px}
+.mo-grid .cell{position:relative;padding-top:100%;border-radius:6px;overflow:hidden;background:rgba(128,128,128,.15);cursor:pointer}
+.mo-grid .cell img,.mo-grid .cell video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.mo-foot{display:flex;align-items:center;gap:12px;font-size:12px;color:var(--sub)}
+.mo-time{flex:1}
+.mo-act{display:flex;gap:12px;align-items:center}
+.mo-act button{font-size:14px;padding:3px 7px;border-radius:6px;background:rgba(128,128,128,.12);color:var(--text)}
+.mo-act button.liked{color:#e04b6b}
+.mo-box{margin-top:8px;background:rgba(128,128,128,.09);border-radius:7px;padding:7px 9px;font-size:13px;line-height:1.6}
+.mo-likes{color:#5b8cff;margin-bottom:4px}
+.mo-cm{word-break:break-word}
+.mo-cm b{color:#5b8cff;font-weight:600}
+.mo-empty{text-align:center;color:var(--sub);font-size:13px;padding:50px 20px;line-height:1.9}
+
+@media (max-width:860px){
+  .mo-cover{height:150px}
+  .mo-grid.g1{grid-template-columns:minmax(0,150px)}
+  .mo-grid.g2{max-width:200px}
+  .mo-grid.g3{max-width:260px}
+}
 @media (max-width:860px){
   .rail{width:52px;flex:0 0 52px}
   .rail-btn{width:40px;height:40px;font-size:20px}
@@ -197,6 +235,7 @@ input,textarea{font-family:inherit}
     <button class="rail-btn active" id="navChats" title="聊天">💬<span class="badge hidden" id="badgeMsg">0</span></button>
     <button class="rail-btn" id="navFriends" title="通讯录">👥<span class="badge hidden" id="badgeReq">0</span></button>
     <button class="rail-btn" id="navShare" title="共享区">📁</button>
+    <button class="rail-btn" id="navMoments" title="朋友圈">🌤️</button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="navSettings" title="设置">⚙️</button>
   </div>
@@ -1464,11 +1503,14 @@ function setView(v){
   $('navChats').classList.toggle('active', v==='chats');
   $('navFriends').classList.toggle('active', v==='friends');
   $('navShare').classList.toggle('active', v==='share');
+  $('navMoments').classList.toggle('active', v==='moments');
   $('navSettings').classList.toggle('active', v==='settings');
 
   if(v==='share'){
-    renderShare();          // 先渲染骨架
-    loadShareFiles();       // 后台拉数据
+    renderShare();
+    loadShareFiles();
+  } else if(v==='moments'){
+    loadMoments();
   } else {
     renderList();
   }
@@ -1477,6 +1519,7 @@ function setView(v){
 $('navChats').onclick=()=>setView('chats');
 $('navFriends').onclick=()=>setView('friends');
 $('navShare').onclick=()=>setView('share');
+$('navMoments').onclick=()=>setView('moments');
 $('navSettings').onclick=()=>setView('settings');
 
 /* ===== 共享区 ===== */
@@ -1652,6 +1695,318 @@ async function deleteShareFile(f){
 
   toast('已删除');
   await loadShareFiles();
+}
+
+/* ===== 朋友圈 ===== */
+let momentsData = [];
+
+async function loadMoments(){
+  toast('加载中…');
+
+  // 1. 我的好友 id 列表
+  const { data: fs } = await sb.from('friendships').select('*')
+    .or(`requester_id.eq.${me.id},addressee_id.eq.${me.id}`)
+    .eq('status', 'accepted');
+
+  const friendIds = (fs || []).map(r => r.requester_id === me.id ? r.addressee_id : r.requester_id);
+
+  // 2. 只拉我和好友的动态
+  const { data: ms, error } = await sb.from('moments')
+    .select('*').in('author_id', [me.id, ...friendIds])
+    .order('created_at', { ascending: false }).limit(100);
+
+  if(error){ console.error(error); toast('加载失败：' + error.message, true); return; }
+  if(!ms || !ms.length){ momentsData = []; renderMoments(); return; }
+
+  const ids = ms.map(m => m.id);
+
+  // 3. 并行获取：作者资料 / 媒体 / 点赞 / 评论
+  const [{ data: profs }, { data: media }, { data: likes }, { data: cmts }] = await Promise.all([
+    sb.from('profiles').select('*').in('id', [me.id, ...friendIds]),
+    sb.from('moment_media').select('*').in('moment_id', ids),
+    sb.from('moment_likes').select('*').in('moment_id', ids),
+    sb.from('moment_comments').select('*').in('moment_id', ids).order('created_at', { ascending: true })
+  ]);
+
+  const pmap = Object.fromEntries((profs || []).map(p => [p.id, p]));
+
+  momentsData = ms.map(m => ({
+    ...m,
+    author: pmap[m.author_id] || { username: '未知', display_name: '未知' },
+    media: (media || []).filter(x => x.moment_id === m.id),
+    likes: (likes || []).filter(x => x.moment_id === m.id),
+    comments: (cmts || []).filter(x => x.moment_id === m.id).map(c => ({
+      ...c, author: pmap[c.author_id] || { username: '未知', display_name: '未知' }
+    }))
+  }));
+
+  renderMoments();
+}
+
+function renderMoments(){
+  const body = $('listBody');
+  const title = $('listTitle');
+  title.textContent = '朋友圈';
+  $('listAction').classList.add('hidden');
+
+  const myName = me ? (me.display_name || me.username) : '';
+
+  let html = `
+    <div class="moments-wrap">
+      <div class="mo-cover">
+        <div class="me">
+          ${avatarHTML(myName, me && me.avatar_url)}
+          <div class="mname">${esc(myName)}</div>
+        </div>
+      </div>
+      <div class="mo-pubbar">
+        <button id="moPublish">📷 发布新动态</button>
+      </div>
+  `;
+
+  if(!momentsData.length){
+    html += `<div class="mo-empty">还没有动态<br/>发布第一条，或等好友更新</div>`;
+  } else {
+    momentsData.forEach(m => {
+      const nm = m.author.display_name || m.author.username;
+      const isMine = m.author_id === me.id;
+      const liked = m.likes.some(l => l.user_id === me.id);
+
+      // 图片/视频九宫格
+      let gridHtml = '';
+      if(m.media.length){
+        const cls = m.media.length === 1 ? 'g1' : (m.media.length === 2 ? 'g2' : 'g3');
+        const cells = m.media.slice(0, 9).map(x => {
+          if(x.type === 'video'){
+            return `<div class="cell" data-video="${esc(x.url)}"><video src="${esc(x.url)}" preload="metadata" muted></video></div>`;
+          }
+          return `<div class="cell" data-img="${esc(x.url)}"><img src="${esc(x.url)}" loading="lazy" alt=""/></div>`;
+        }).join('');
+        gridHtml = `<div class="mo-grid ${cls}">${cells}</div>`;
+      }
+
+      // 点赞 / 评论
+      const likeNames = m.likes.map(l => {
+        const p = l.user_id === me.id ? me : null;
+        return l._name || (p ? (p.display_name || p.username) : '');
+      }).filter(Boolean);
+
+      let boxHtml = '';
+      if(likeNames.length || m.comments.length){
+        boxHtml = `<div class="mo-box">`;
+        if(likeNames.length){
+          boxHtml += `<div class="mo-likes">❤️ ${likeNames.map(esc).join('、')}</div>`;
+        }
+        m.comments.forEach(c => {
+          const cn = c.author.display_name || c.author.username;
+          boxHtml += `<div class="mo-cm"><b>${esc(cn)}</b>：${esc(c.content)}</div>`;
+        });
+        boxHtml += `</div>`;
+      }
+
+      html += `
+        <div class="mo-item" data-mid="${m.id}">
+          ${avatarHTML(nm, m.author.avatar_url)}
+          <div class="mo-body">
+            <div class="mo-name">${esc(nm)}</div>
+            ${m.content ? `<div class="mo-text">${esc(m.content)}</div>` : ''}
+            ${gridHtml}
+            <div class="mo-foot">
+              <span class="mo-time">${timeLabel(m.created_at)}</span>
+              <div class="mo-act">
+                <button class="mo-like ${liked?'liked':''}" data-like="${m.id}">${liked?'❤️':'🤍'}</button>
+                <button class="mo-cmt" data-cmt="${m.id}">💬</button>
+                ${isMine ? `<button data-del="${m.id}" data-paths='${JSON.stringify(m.media.map(x=>x.path))}'>🗑️</button>` : ''}
+              </div>
+            </div>
+            ${boxHtml}
+          </div>
+        </div>
+      `;
+    });
+  }
+
+  html += `</div>`;
+  body.innerHTML = html;
+
+  // 绑定事件
+  $('moPublish').onclick = openMomentPublish;
+
+  body.querySelectorAll('[data-img]').forEach(el => {
+    el.onclick = () => {
+      $('lightboxImg').src = el.dataset.img;
+      $('lightbox').classList.remove('hidden');
+    };
+  });
+
+  body.querySelectorAll('[data-video]').forEach(el => {
+    el.onclick = () => {
+      const host = $('modalHost');
+      host.innerHTML = `<div class="modal"><div class="modal-card">
+        <video src="${el.dataset.video}" controls autoplay style="max-width:100%;border-radius:10px"></video>
+        <div class="row"><button class="btn btn-sec" onclick="document.getElementById('modalHost').innerHTML=''">关闭</button></div>
+      </div></div>`;
+    };
+  });
+
+  body.querySelectorAll('[data-like]').forEach(b => {
+    b.onclick = () => toggleLike(b.dataset.like);
+  });
+
+  body.querySelectorAll('[data-cmt]').forEach(b => {
+    b.onclick = () => openComment(b.dataset.cmt);
+  });
+
+  body.querySelectorAll('[data-del]').forEach(b => {
+    b.onclick = () => deleteMoment(b.dataset.del, JSON.parse(b.dataset.paths || '[]'));
+  });
+}
+
+async function toggleLike(mid){
+  const m = momentsData.find(x => x.id === mid);
+  if(!m) return;
+  const liked = m.likes.some(l => l.user_id === me.id);
+
+  if(liked){
+    await sb.from('moment_likes').delete().eq('moment_id', mid).eq('user_id', me.id);
+  } else {
+    await sb.from('moment_likes').insert({ moment_id: mid, user_id: me.id });
+  }
+  await loadMoments();
+}
+
+function openComment(mid){
+  const host = $('modalHost');
+  host.innerHTML = `<div class="modal"><div class="modal-card">
+    <h3>写评论</h3>
+    <div class="field"><textarea id="cmtInput" rows="3" style="width:100%;padding:10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:14px;outline:none;resize:none" placeholder="说点什么…"></textarea></div>
+    <div class="row">
+      <button class="btn btn-sec" id="cmtCancel">取消</button>
+      <button class="btn" id="cmtSend">发送</button>
+    </div>
+  </div></div>`;
+
+  const close = () => host.innerHTML = '';
+  $('cmtCancel').onclick = close;
+  host.querySelector('.modal').onclick = e => { if(e.target.classList.contains('modal')) close(); };
+
+  $('cmtSend').onclick = async () => {
+    const v = $('cmtInput').value.trim();
+    if(!v){ toast('评论不能为空', true); return; }
+    const { error } = await sb.from('moment_comments')
+      .insert({ moment_id: mid, author_id: me.id, content: v });
+    if(error){ toast('评论失败：' + error.message, true); return; }
+    close();
+    toast('评论成功');
+    await loadMoments();
+  };
+}
+
+async function deleteMoment(mid, paths){
+  if(!confirm('确定删除这条动态吗？\n删除后图片视频也会彻底移除。')) return;
+
+  if(paths.length) await sb.storage.from('moments').remove(paths);
+  const { error } = await sb.from('moments').delete().eq('id', mid);
+  if(error){ toast('删除失败：' + error.message, true); return; }
+
+  toast('已删除');
+  await loadMoments();
+}
+
+function openMomentPublish(){
+  const host = $('modalHost');
+  host.innerHTML = `<div class="modal"><div class="modal-card">
+    <h3>发布动态</h3>
+    <div class="field">
+      <textarea id="moText" rows="4" style="width:100%;padding:10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:14px;outline:none;resize:none" placeholder="这一刻的想法…"></textarea>
+    </div>
+    <div class="upload-bar" style="padding:0 0 12px">
+      <button class="sec" id="moAddImg">🖼️ 加图片</button>
+      <button class="sec" id="moAddVid">🎬 加视频</button>
+    </div>
+    <div id="moPreview" class="grid" style="padding:0"></div>
+    <div class="hint">最多 9 张图片，或 1 个视频（50MB 以内）</div>
+    <div class="row">
+      <button class="btn btn-sec" id="moCancel">取消</button>
+      <button class="btn" id="moSend">发布</button>
+    </div>
+  </div></div>`;
+
+  let picked = [];
+
+  const close = () => host.innerHTML = '';
+  $('moCancel').onclick = close;
+  host.querySelector('.modal').onclick = e => { if(e.target.classList.contains('modal')) close(); };
+
+  const refreshPreview = () => {
+    const box = $('moPreview');
+    box.innerHTML = picked.map((f, i) => `
+      <div class="card" style="position:relative">
+        <div class="thumb">${f.type.startsWith('image/') ? `<img src="${URL.createObjectURL(f)}"/>` : '🎬'}</div>
+        <div class="meta"><div class="cname">${esc(f.name)}</div></div>
+        <div class="del" data-rm="${i}">×</div>
+      </div>`).join('');
+    box.querySelectorAll('[data-rm]').forEach(b => {
+      b.onclick = () => { picked.splice(Number(b.dataset.rm), 1); refreshPreview(); };
+    });
+  };
+
+  const pick = (accept) => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = accept;
+    inp.multiple = accept === 'image/*';
+    inp.onchange = () => {
+      const files = Array.from(inp.files || []);
+      for(const f of files){
+        if(f.size > 50 * 1024 * 1024){ toast(`「${f.name}」超过 50MB`, true); continue; }
+        picked.push(f);
+      }
+      if(picked.length > 9) picked = picked.slice(0, 9);
+      refreshPreview();
+    };
+    inp.click();
+  };
+
+  $('moAddImg').onclick = () => pick('image/*');
+  $('moAddVid').onclick = () => pick('video/*');
+
+  $('moSend').onclick = async () => {
+    const text = $('moText').value.trim();
+    if(!text && !picked.length){ toast('写点什么或加个图片吧', true); return; }
+
+    const btn = $('moSend');
+    btn.disabled = true; btn.textContent = '发布中…';
+
+    // 1. 建动态
+    const { data: mo, error } = await sb.from('moments')
+      .insert({ author_id: me.id, content: text || null }).select().maybeSingle();
+    if(error){ btn.disabled = false; btn.textContent = '发布'; toast('发布失败：' + error.message, true); return; }
+
+    // 2. 逐个上传媒体
+    for(const f of picked){
+      const ext = (f.name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0].toLowerCase();
+      const rand = Math.random().toString(36).slice(2, 10);
+      const path = `${me.id}/${Date.now()}_${rand}${ext}`;
+
+      const { error: upErr } = await sb.storage.from('moments').upload(path, f, { cacheControl: '31536000' });
+      if(upErr){ toast('上传失败：' + upErr.message, true); continue; }
+
+      const { data: pub } = sb.storage.from('moments').getPublicUrl(path);
+      await sb.from('moment_media').insert({
+        moment_id: mo.id,
+        type: f.type.startsWith('video/') ? 'video' : 'image',
+        url: pub.publicUrl,
+        path: path,
+        name: f.name,
+        size: f.size
+      });
+    }
+
+    close();
+    toast('已发布');
+    await loadMoments();
+  };
 }
 
 $('listAction').onclick=()=>{
