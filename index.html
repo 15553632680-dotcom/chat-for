@@ -795,10 +795,22 @@ function subscribeRealtime(){
         { event: 'INSERT', schema: 'public', table: 'messages' },
         payload => {
           const m = payload.new;
-          console.log('[realtime] 收到新消息', m);
 
-          // 当前正打开这个会话 → 直接插入气泡
           if(activeConv && m.conversation_id === activeConv.id){
+            // 关键：自己发的消息，本地已经有临时气泡了，不要再插一次
+            if(m.sender_id === me.id){
+              const hasTemp = msgs.some(x =>
+                (typeof x.id === 'string' && x.id.startsWith('tmp-')) &&
+                x.conversation_id === m.conversation_id &&
+                (x.content || '') === (m.content || '') &&
+                (x.file_name || '') === (m.file_name || '')
+              );
+              if(hasTemp){
+                console.log('[realtime] 跳过自己消息的重复推送');
+                return;
+              }
+            }
+
             if(!msgs.some(x => x.id === m.id)){
               msgs.push(m);
               appendMessage(m);
@@ -806,7 +818,6 @@ function subscribeRealtime(){
               markRead(activeConv.id);
             }
           }
-          // 无论是否当前会话，都刷新列表（未读红点、最后消息）
           loadConversations();
         })
     .subscribe((status, err) => {
@@ -859,7 +870,16 @@ function startPolling(){
     if(activeConv?.id !== cid) return;
 
     const known = new Set(msgs.map(x => x.id));
-    const fresh = data.filter(m => !known.has(m.id)).reverse();
+    // 排除自己已显示的临时消息（避免重复补同一条）
+    const pendingTexts = new Set(
+      msgs.filter(x => typeof x.id === 'string' && x.id.startsWith('tmp-'))
+          .map(x => (x.content || '') + '|' + (x.file_name || ''))
+    );
+    const fresh = data.filter(m => {
+      if(known.has(m.id)) return false;
+      if(m.sender_id === me.id && pendingTexts.has((m.content || '') + '|' + (m.file_name || ''))) return false;
+      return true;
+    }).reverse();
     if(fresh.length){
       console.log('[poll] 补到', fresh.length, '条漏掉的消息');
       fresh.forEach(m => {
