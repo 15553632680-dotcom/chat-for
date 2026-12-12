@@ -236,6 +236,7 @@ input,textarea{font-family:inherit}
     <button class="rail-btn" id="navFriends" title="通讯录">👥<span class="badge hidden" id="badgeReq">0</span></button>
     <button class="rail-btn" id="navShare" title="共享区">📁</button>
     <button class="rail-btn" id="navMoments" title="朋友圈">🌤️</button>
+    <button class="rail-btn" id="navVault" title="私密空间">🔒</button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="navSettings" title="设置">⚙️</button>
   </div>
@@ -1504,6 +1505,7 @@ function setView(v){
   $('navFriends').classList.toggle('active', v==='friends');
   $('navShare').classList.toggle('active', v==='share');
   $('navMoments').classList.toggle('active', v==='moments');
+  $('navVault').classList.toggle('active', v==='vault');
   $('navSettings').classList.toggle('active', v==='settings');
 
   if(v==='share'){
@@ -1511,6 +1513,8 @@ function setView(v){
     loadShareFiles();
   } else if(v==='moments'){
     loadMoments();
+  } else if(v==='vault'){
+    loadVault();
   } else {
     renderList();
   }
@@ -1520,6 +1524,7 @@ $('navChats').onclick=()=>setView('chats');
 $('navFriends').onclick=()=>setView('friends');
 $('navShare').onclick=()=>setView('share');
 $('navMoments').onclick=()=>setView('moments');
+$('navVault').onclick=()=>setView('vault');
 $('navSettings').onclick=()=>setView('settings');
 
 /* ===== 共享区 ===== */
@@ -2012,6 +2017,182 @@ function openMomentPublish(){
 $('listAction').onclick=()=>{
   if(view==='chats'||view==='friends') openAddFriend();
 };
+
+/* ===== 私密空间 ===== */
+let vaultItems = [];
+
+async function loadVault(){
+  const { data, error } = await sb.from('vault_items')
+    .select('*').eq('owner_id', me.id)
+    .order('created_at', { ascending: false }).limit(500);
+
+  if(error){ console.error(error); toast('加载失败：' + error.message, true); return; }
+  vaultItems = data || [];
+  await renderVault();
+}
+
+async function renderVault(){
+  const body = $('listBody');
+  const title = $('listTitle');
+  title.textContent = '私密空间';
+  $('listAction').classList.add('hidden');
+
+  body.innerHTML = `
+    <div style="padding:12px 14px;background:rgba(255,193,7,.12);border-bottom:1px solid var(--line);font-size:12px;color:var(--sub);line-height:1.6">
+      🔒 这里的内容只有你自己能查看<br/>其他人即使拿到链接也打不开
+    </div>
+    <div class="upload-bar">
+      <button id="vaultUp">＋ 上传文件</button>
+      <button class="sec" id="vaultRefresh">↻ 刷新</button>
+    </div>
+    ${vaultItems.length ? '<div class="grid" id="vaultGrid"></div>'
+      : '<div class="share-empty">私密空间是空的<br/>上传文件或视频，只有你能看</div>'}
+  `;
+
+  $('vaultUp').onclick = pickVaultUpload;
+  $('vaultRefresh').onclick = () => { toast('刷新中…'); loadVault(); };
+
+  const grid = $('vaultGrid');
+  if(!grid) return;
+
+  // 为每个文件生成签名 URL（1 小时有效）
+  for(const it of vaultItems){
+    let signedUrl = null;
+    try{
+      const { data } = await sb.storage.from('vault')
+        .createSignedUrl(it.path, 3600);
+      signedUrl = data && data.signedUrl;
+    }catch(e){ console.warn('签名失败', it.path, e); }
+
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    let thumb = '<div style="font-size:34px">📄</div>';
+    if(it.type === 'image' && signedUrl){
+      thumb = `<img src="${esc(signedUrl)}" loading="lazy" alt=""/>`;
+    } else if(it.type === 'video' && signedUrl){
+      thumb = `<video src="${esc(signedUrl)}" preload="metadata" muted></video>`;
+    }
+
+    card.innerHTML = `
+      <div class="thumb">${thumb}</div>
+      <div class="meta">
+        <div class="cname" title="${esc(it.name)}">${esc(it.name)}</div>
+        <div class="csub">${sizeLabel(it.size)} · ${timeLabel(it.created_at)}</div>
+      </div>
+      <div class="del" title="删除">×</div>
+    `;
+
+    card.onclick = () => openVaultPreview(it, signedUrl);
+    card.querySelector('.del').onclick = async e => {
+      e.stopPropagation();
+      await deleteVaultItem(it);
+    };
+
+    grid.appendChild(card);
+  }
+}
+
+function openVaultPreview(it, signedUrl){
+  const host = $('modalHost');
+  let content = '';
+
+  if(it.type === 'image' && signedUrl){
+    content = `<img src="${esc(signedUrl)}" style="max-width:100%;border-radius:10px" alt=""/>`;
+  } else if(it.type === 'video' && signedUrl){
+    content = `<video src="${esc(signedUrl)}" controls autoplay style="max-width:100%;border-radius:10px"></video>`;
+  } else {
+    content = `<div style="text-align:center;padding:20px 0;font-size:48px">📄</div>`;
+  }
+
+  host.innerHTML = `<div class="modal"><div class="modal-card">
+    <h3 style="word-break:break-all">${esc(it.name)}</h3>
+    ${content}
+    <div class="hint">${sizeLabel(it.size)} · 上传于 ${fullTime(it.created_at)}</div>
+    <div class="row">
+      <button class="btn btn-sec" id="vpClose">关闭</button>
+      <button class="btn" id="vpDown">打开</button>
+    </div>
+  </div></div>`;
+
+  const close = () => host.innerHTML = '';
+  $('vpClose').onclick = close;
+  host.querySelector('.modal').onclick = e => { if(e.target.classList.contains('modal')) close(); };
+  $('vpDown').onclick = async () => {
+    // 重新生成一个 60 秒的签名链接用于下载
+    const { data } = await sb.storage.from('vault').createSignedUrl(it.path, 60);
+    if(data && data.signedUrl){
+      window.open(data.signedUrl, '_blank');
+    } else {
+      toast('链接生成失败', true);
+    }
+  };
+}
+
+function pickVaultUpload(){
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.multiple = true;
+  inp.onchange = async () => {
+    const files = Array.from(inp.files || []);
+    if(files.length) await uploadToVault(files);
+  };
+  inp.click();
+}
+
+async function uploadToVault(files){
+  const total = files.length;
+
+  for(let i = 0; i < total; i++){
+    const f = files[i];
+    if(f.size > 50 * 1024 * 1024){
+      toast(`「${f.name}」超过 50MB，已跳过`, true);
+      continue;
+    }
+    toast(`上传 ${i+1}/${total}：${f.name.slice(0, 14)}…`);
+
+    const ext = (f.name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0].toLowerCase();
+    const rand = Math.random().toString(36).slice(2, 10);
+    // 路径第一段必须是自己的 uid，RLS 才能放行
+    const path = `${me.id}/${Date.now()}_${rand}${ext}`;
+
+    const { error: upErr } = await sb.storage.from('vault')
+      .upload(path, f, { cacheControl: '31536000', upsert: false });
+
+    if(upErr){ toast(`「${f.name}」上传失败：${upErr.message}`, true); continue; }
+
+    let type = 'file';
+    if(f.type.startsWith('image/')) type = 'image';
+    else if(f.type.startsWith('video/')) type = 'video';
+
+    const { error: dbErr } = await sb.from('vault_items').insert({
+      owner_id: me.id,
+      name: f.name,
+      path: path,
+      size: f.size,
+      mimetype: f.type,
+      type: type
+    });
+
+    if(dbErr) toast(`「${f.name}」记录失败：${dbErr.message}`, true);
+    await new Promise(r => setTimeout(r, 120));
+  }
+
+  toast(`已上传 ${total} 个文件`);
+  await loadVault();
+}
+
+async function deleteVaultItem(it){
+  if(!confirm(`确定删除「${it.name}」吗？\n删除后无法恢复。`)) return;
+
+  const { error: dbErr } = await sb.from('vault_items').delete().eq('id', it.id);
+  if(dbErr){ toast('删除失败：' + dbErr.message, true); return; }
+
+  await sb.storage.from('vault').remove([it.path]);
+
+  toast('已删除');
+  await loadVault();
+}
 
 $('backBtn').onclick=()=>{
   $('app').classList.remove('chat-open');
