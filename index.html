@@ -714,7 +714,8 @@ async function syncReadState(cid){
 function renderList(){
   const body=$('listBody'), title=$('listTitle');
   title.textContent = view==='chats'?'聊天' : view==='friends'?'通讯录' : '设置';
-  $('listAction').classList.toggle('hidden', view==='settings');
+  // 只有聊天和通讯录才显示 ＋ 按钮
+  $('listAction').classList.toggle('hidden', !(view==='chats' || view==='friends'));
 
   if(view==='chats'){
     $('listAction').textContent='＋';
@@ -1508,8 +1509,13 @@ function setView(v){
   $('navVault').classList.toggle('active', v==='vault');
   $('navSettings').classList.toggle('active', v==='settings');
 
+  // 切换页面时先退出聊天全屏状态
+  $('app').classList.remove('chat-open');
+
+  // 先清空列表，避免旧内容残留导致点击错位
+  $('listBody').innerHTML = '';
+
   if(v==='share'){
-    renderShare();
     loadShareFiles();
   } else if(v==='moments'){
     loadMoments();
@@ -1518,7 +1524,6 @@ function setView(v){
   } else {
     renderList();
   }
-  if(innerWidth<=860) $('app').classList.remove('chat-open');
 }
 $('navChats').onclick=()=>setView('chats');
 $('navFriends').onclick=()=>setView('friends');
@@ -1526,6 +1531,14 @@ $('navShare').onclick=()=>setView('share');
 $('navMoments').onclick=()=>setView('moments');
 $('navVault').onclick=()=>setView('vault');
 $('navSettings').onclick=()=>setView('settings');
+
+/* 防止侧边栏以外的点击误触 */
+document.querySelectorAll('.rail-btn').forEach(btn => {
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    if(innerWidth <= 860) $('app').classList.remove('chat-open');
+  });
+});
 
 /* ===== 共享区 ===== */
 let shareFiles = [];
